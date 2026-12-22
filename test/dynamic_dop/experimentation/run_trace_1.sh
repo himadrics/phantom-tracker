@@ -1,5 +1,7 @@
 #!/bin/bash
-set -u
+# -m: give background jobs their own process group, so terminal Ctrl-C
+# doesn't also hit trace-cmd directly (double-signaling corrupts its merge)
+set -um
 
 # run from this script's own directory — matches setup_vms.sh
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -53,36 +55,25 @@ SSH_OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMo
 TARGET_SSH_CMD=(ssh -p "$TARGET_SSH_PORT" "${SSH_OPTS[@]}" debian@localhost)
 NOISY_SSH_CMD=(ssh -p "$NOISY_SSH_PORT" "${SSH_OPTS[@]}" debian@localhost)
 
-# stops everything this script started (not the vms, so a re-run after
-# failure doesn't need to rebuild them) and finalizes traces, both on
-# normal exit and on Ctrl-C/TERM. FINALIZED guards against running the
-# finalization twice (EXIT always fires once more after INT/TERM).
+# only run 1 is traced — stops+syncs the trace as soon as run 1 ends (seen
+# in this script's own log, since dop_benchmark_pvsched.sh tees "END RUN
+# i/N" to its stdout) or on Ctrl-C/TERM, whichever comes first, without
+# killing the benchmark itself: RUNS-1 more runs may still be in flight
+# untraced, for timing stats. Guarded by a marker file rather than a plain
+# variable since the watcher below runs in a subshell and can't write back
+# to this shell's variables.
+TRACE_FINALIZED_MARKER="$TRACE_OUTPUT_DIR/.trace1_finalized"
+rm -f "$TRACE_FINALIZED_MARKER"
 TRACE_PID=""
-BENCH_PID=""
-OSC_PID=""
-FINALIZED=0
-cleanup() {
-    echo "[+] Cleaning up..."
-    if [[ -n "$OSC_PID" ]] && kill -0 "$OSC_PID" 2>/dev/null; then
-        kill "$OSC_PID" 2>/dev/null
-    fi
-    # resume in case paused (mid STRESS_OSC_LOW) — a stopped process won't exit on SIGTERM
-    "${NOISY_SSH_CMD[@]}" "sudo pkill -CONT stress-ng" 2>/dev/null
-    "${NOISY_SSH_CMD[@]}" "sudo pkill -f stress-ng" 2>/dev/null
-
-    if (( FINALIZED )); then
+finalize_trace() {
+    if [[ -e "$TRACE_FINALIZED_MARKER" ]]; then
         return
     fi
-    FINALIZED=1
+    touch "$TRACE_FINALIZED_MARKER"
 
-    # kill the local ssh client (drops the remote session) and pkill the
-    # remote benchmark directly as a backup
-    if [[ -n "$BENCH_PID" ]] && kill -0 "$BENCH_PID" 2>/dev/null; then
-        kill "$BENCH_PID" 2>/dev/null
-    fi
-    "${TARGET_SSH_CMD[@]}" "sudo pkill -f dop_benchmark_pvsched.sh" 2>/dev/null
-
-    "${TARGET_SSH_CMD[@]}" "sudo pkill -INT -f 'trace-cmd record'" 2>/dev/null
+    # -o: signal only the top process, not its identical-cmdline per-cpu
+    # workers too — hitting all of them at once corrupts the merge
+    "${TARGET_SSH_CMD[@]}" "sudo pkill -INT -o -f 'trace-cmd record'" 2>/dev/null
     sleep 3 # let the guest-side recording flush before scp
 
     if [[ -n "$TRACE_PID" ]] && kill -0 "$TRACE_PID" 2>/dev/null; then
@@ -96,6 +87,13 @@ cleanup() {
     trace_ok() {
         [[ -s "$1" ]] && trace-cmd report --cpus "$1" 2>/dev/null | grep -q '^[[:space:]]*[0-9]'
     }
+
+    # retry: a big host recording can still be mid-merge for a few seconds
+    # after wait "$TRACE_PID" returns
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        trace_ok "$HOST_TRACE_FILE" && trace_ok "$GUEST_TRACE_FILE" && break
+        sleep 2
+    done
 
     if trace_ok "$HOST_TRACE_FILE" && trace_ok "$GUEST_TRACE_FILE"; then
         # exclude the "sudo qemu-system-x86_64 ..." wrapper — it also
@@ -123,6 +121,41 @@ cleanup() {
         echo "  for this run so far (benchmark timing results, if any printed" >&2
         echo "  above, are still valid)" >&2
     fi
+}
+
+# stops everything else this script started (not the vms, so a re-run
+# after failure doesn't need to rebuild them), on normal exit or
+# Ctrl-C/TERM. FINALIZED guards against running this twice (EXIT always
+# fires once more after INT/TERM's own exit).
+BENCH_PID=""
+OSC_PID=""
+WATCH_PID=""
+FINALIZED=0
+cleanup() {
+    echo "[+] Cleaning up..."
+    if [[ -n "$WATCH_PID" ]] && kill -0 "$WATCH_PID" 2>/dev/null; then
+        kill "$WATCH_PID" 2>/dev/null
+    fi
+    if [[ -n "$OSC_PID" ]] && kill -0 "$OSC_PID" 2>/dev/null; then
+        kill "$OSC_PID" 2>/dev/null
+    fi
+    # resume in case paused (mid STRESS_OSC_LOW) — a stopped process won't exit on SIGTERM
+    "${NOISY_SSH_CMD[@]}" "sudo pkill -CONT stress-ng" 2>/dev/null
+    "${NOISY_SSH_CMD[@]}" "sudo pkill -f stress-ng" 2>/dev/null
+
+    if (( FINALIZED )); then
+        return
+    fi
+    FINALIZED=1
+
+    # kill the local ssh client (drops the remote session) and pkill the
+    # remote benchmark directly as a backup
+    if [[ -n "$BENCH_PID" ]] && kill -0 "$BENCH_PID" 2>/dev/null; then
+        kill "$BENCH_PID" 2>/dev/null
+    fi
+    "${TARGET_SSH_CMD[@]}" "sudo pkill -f dop_benchmark_pvsched.sh" 2>/dev/null
+
+    finalize_trace
 }
 trap cleanup EXIT INT TERM
 
@@ -180,17 +213,25 @@ if [[ "$STRESS_TYPE" == "cpu" ]]; then
         # one-shot ssh calls, not a standing remote loop — avoids pkill -f
         # self-matching its own cmdline and self-freezing on SIGSTOP.
         # Matching by process name (no -f) sidesteps this entirely.
+        #
+        # the first low->high transition runs here in the foreground
+        # (blocking), not inside the background loop below, so the
+        # benchmark start right after it is pinned to that exact moment —
+        # otherwise an independent warm-up sleep can drift out of sync with
+        # the oscillator and land run 1 anywhere in the cycle
+        "${NOISY_SSH_CMD[@]}" "sudo pkill -STOP stress-ng" 2>/dev/null
+        sleep "$STRESS_OSC_LOW"
+        "${NOISY_SSH_CMD[@]}" "sudo pkill -CONT stress-ng" 2>/dev/null
         (
-            # pause immediately — stress-ng launched at full load above
-            "${NOISY_SSH_CMD[@]}" "sudo pkill -STOP stress-ng" 2>/dev/null
             while true; do
-                sleep "$STRESS_OSC_LOW"
-                "${NOISY_SSH_CMD[@]}" "sudo pkill -CONT stress-ng" 2>/dev/null
                 sleep "$STRESS_OSC_HIGH"
                 "${NOISY_SSH_CMD[@]}" "sudo pkill -STOP stress-ng" 2>/dev/null
+                sleep "$STRESS_OSC_LOW"
+                "${NOISY_SSH_CMD[@]}" "sudo pkill -CONT stress-ng" 2>/dev/null
             done
         ) &
         OSC_PID=$!
+        SKIP_WARMUP_SLEEP=1
     fi
 else
     "${NOISY_SSH_CMD[@]}" "sudo systemd-run --unit=stress-ng --slice=system.slice --collect \
@@ -200,13 +241,28 @@ else
         --seed $STRESS_SEED"
 fi
 
-sleep 10
+if [[ -z "${SKIP_WARMUP_SLEEP:-}" ]]; then
+    sleep 10
+fi
 
 # SKIP_INTERNAL_TRACE: this script already records the target vm locally.
 # Backgrounded + wait rather than foreground — a trap on INT/TERM doesn't
 # interrupt a foreground command, but wait on a background job does.
 "${TARGET_SSH_CMD[@]}" "SKIP_INTERNAL_TRACE=1 RUNS=$RUNS bash /mnt/hostshare/dynamic_dop/dop_benchmark_pvsched.sh" &
 BENCH_PID=$!
+
+# only run 1 needs tracing; stop it as soon as the benchmark's own "END RUN
+# 1/N" line shows up in this script's log, letting any remaining runs keep
+# going untraced for timing stats
+(
+    tail -n0 -F "$HOME/run_trace_1.log" 2>/dev/null | grep -qm1 '^END RUN 1/'
+    finalize_trace
+) &
+WATCH_PID=$!
+
 wait "$BENCH_PID"
 BENCH_PID=""
+if [[ -n "$WATCH_PID" ]] && kill -0 "$WATCH_PID" 2>/dev/null; then
+    kill "$WATCH_PID" 2>/dev/null
+fi
 echo "[+] Benchmark finished."
