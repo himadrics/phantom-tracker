@@ -49,6 +49,9 @@ pvsched-ebpf/host/h2g_msg_timer_loader
 test/h2g_read_test
 test/omp_test
 pvsched-shmem/host/usr/register_vm_backend
+test/stress/stress
+test/stress/trace*.csv
+test/stress/trace*.png
 
 # =========================
 # VM / images

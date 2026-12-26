@@ -1,0 +1,72 @@
+Random spinner stress workload
+===============================
+
+This tool simulates a noisy-neighbor VM: one pthread per vCPU, each
+independently busy-spinning (consuming a full pCPU) or sleeping, following
+a precomputed pseudo-random schedule. It approximates the "random spinners"
+competing workload described in the Phantom Tracker thesis defense, used
+there to generate varying host contention against a target VM running the
+NAS benchmarks.
+
+Each thread's schedule comes from two tables generated once at startup:
+
+  exec_seq[step]      how many threads (by lowest id) should be busy-spinning
+                       during this step. Each value is a Gaussian random walk
+                       centered on the previous one, bounded to [1, size].
+
+  sleep_seq[id][step]  for a thread not selected at this step, how many steps
+                       to sleep before it would next be selected.
+
+A "step" is one fixed-length slice of wall-clock time (step_size_ms). Both
+tables cycle every SEQ_LEN (64) steps.
+
+
+Build
+-----
+
+    make
+
+Produces ./stress. make clean removes build and trace output.
+
+
+Run
+---
+
+    ./stress [seed] [size] [stddev] [step_size_ms] [duration_sec] [csv_path]
+
+All arguments are optional and positional, defaulting to:
+
+    seed=64  size=8  stddev=1  step_size_ms=100  duration_sec=20  csv_path=trace.csv
+
+  seed           srand() seed; same seed reproduces the same exec_seq/sleep_seq.
+  size           number of worker threads (one per simulated vCPU).
+  stddev         how far exec_seq can drift step-to-step. Low values (1-2) give
+                 a smooth, slowly-drifting load; higher values (5+) give more
+                 volatile swings closer to the thesis reference plots.
+  step_size_ms   duration of one step, in milliseconds.
+  duration_sec   stop automatically after this many seconds (0 disables this
+                 and the process runs until killed).
+  csv_path       where the live "threads currently running" trace is written.
+
+The process also exits cleanly on SIGINT/SIGTERM, shutting down within
+~50ms regardless of how long any individual thread's current sleep is.
+
+While running, it writes csv_path continuously (sampled every 20ms) with
+columns: elapsed_sec, all_threads, running_threads. running_threads is a
+live count of threads currently busy-spinning, i.e. what you'd see if you
+sampled "nr_running_vcpus" on a real host.
+
+
+Graph
+-----
+
+    make graph [SEED=64] [SIZE=64] [STD=1] [DURATION=20]
+
+Runs two traces (step sizes 1000ms and 100ms) at the given parameters and
+renders trace.png: a two-panel step plot (all_threads flat in red,
+running_threads in green), matching the style of the thesis's
+"Random workload characteristics: Step Size" slides. Requires python3 with
+pandas and matplotlib installed.
+
+Intermediate CSVs (trace_1000ms.csv, trace_100ms.csv) are left in place for
+inspection.
